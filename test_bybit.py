@@ -4,7 +4,7 @@ import time
 import urllib.request
 import urllib.error
 
-BASE = "https://api.bybit.com"
+BASE = "https://api.bytick.com"
 
 def request(path):
     url = BASE + path
