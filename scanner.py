@@ -1003,9 +1003,7 @@ def get_bars(exchange, symbol, interval, limit):
             "-USDT-SWAP"
         )
 
-        if interval == "1m":
-            bar = "1m"
-        elif interval == "5m":
+        if interval == "5m":
             bar = "5m"
         elif interval == "4h":
             bar = "4H"
@@ -1022,9 +1020,7 @@ def get_bars(exchange, symbol, interval, limit):
 
     contract = _base(symbol) + "_USDT"
 
-    if interval == "1m":
-        gate_interval = "1m"
-    elif interval == "5m":
+    if interval == "5m":
         gate_interval = "5m"
     elif interval == "4h":
         gate_interval = "4h"
@@ -1511,17 +1507,17 @@ def fb_events(days, fb_config):
     return ev, atr
 
 
-def fb_compute(days, m5, m1, now_ms=None, interval_seconds=86400, fb_config=None):
+def fb_compute(days, m5, now_ms=None, interval_seconds=86400, fb_config=None):
     """
-    Rebuild level state from the available 5-minute history, then
-    confirm new touches using CLOSED 1-minute candles only.
-
-    The 5m stream is replayed only up to the start of the 1m window.
-    This avoids processing the same market interval twice.
+    Build levels on the selected timeframe and detect their
+    false-breakout/touch events using 5-minute candles.
 
     interval_seconds:
         86400 = daily levels
         14400 = 4H levels
+
+    Historical invalidation is checked using the same timeframe
+    as the level formation timeframe.
     """
 
     if fb_config is None:
@@ -1530,12 +1526,12 @@ def fb_compute(days, m5, m1, now_ms=None, interval_seconds=86400, fb_config=None
     n = len(days)
     L = fb_config["swing"]
 
-    if n < L * 2 + 20 or not m1:
-        return {"levels": [], "events": []}
+    if n < L * 2 + 20:
+        return {
+            "levels": [],
+            "events": []
+        }
 
-    # Sort defensively; both exchanges should return chronological rows.
-    m5 = sorted(m5 or [], key=lambda b: int(b["time"]))
-    m1 = sorted(m1, key=lambda b: int(b["time"]))
     ev, atr = fb_events(days, fb_config)
 
     H = []
@@ -1548,6 +1544,7 @@ def fb_compute(days, m5, m1, now_ms=None, interval_seconds=86400, fb_config=None
             for x in arr
         ):
             return
+
         arr.append({
             "side": side,
             "price": it["price"],
@@ -1555,130 +1552,163 @@ def fb_compute(days, m5, m1, now_ms=None, interval_seconds=86400, fb_config=None
             "st": 0,
             "touch": 0
         })
+
         if len(arr) > 240:
             arr.pop(0)
 
     def add_bar(i):
         e = ev[i]
+
         if e:
             for x in e["h"]:
                 add(H, "H", x, e["atr"] or 0)
+
             for x in e["l"]:
                 add(Lo, "L", x, e["atr"] or 0)
 
-    # Use the original 5m history window to decide how far back
-    # level state must be reconstructed from daily/4H candles.
-    history_start = m5[0]["time"] if m5 else m1[0]["time"]
-    start_boundary = (
-        (history_start + interval_seconds - 1) // interval_seconds
-    ) * interval_seconds
-    k = next(
-        (i for i, d in enumerate(days) if d["time"] >= start_boundary),
-        -1
-    )
-    i_start = k if k >= 0 else n
+    if m5:
+        start_boundary = (
+            (m5[0]["time"] + interval_seconds - 1)
+            // interval_seconds
+        ) * interval_seconds
+
+        k = next(
+            (
+                i for i, d in enumerate(days)
+                if d["time"] >= start_boundary
+            ),
+            -1
+        )
+
+        i_start = k if k >= 0 else n
+    else:
+        i_start = n
+
     if i_start > n - 1:
         i_start = n - 1
 
     # Reconstruct levels before the available 5m history.
+    # Daily levels are invalidated by daily candles.
+    # 4H levels are invalidated by 4H candles.
     for i in range(i_start):
         add_bar(i)
-        H = [x for x in H if days[i]["high"] < x["price"]]
-        Lo = [x for x in Lo if days[i]["low"] > x["price"]]
+
+        H = [
+            x for x in H
+            if days[i]["high"] < x["price"]
+        ]
+
+        Lo = [
+            x for x in Lo
+            if days[i]["low"] > x["price"]
+        ]
 
     events = []
     cur = i_start
+
     add_bar(cur)
-    now_sec = (now_ms or int(time.time() * 1000)) / 1000
 
-    def process_bar(b, duration_seconds, emit_event):
-        nonlocal cur, H, Lo
+    now_sec = (
+        (now_ms or int(time.time() * 1000)) / 1000
+    )
 
+    for bi, b in enumerate(m5):
         if b["time"] < days[i_start]["time"]:
-            return
+            continue
 
-        while cur + 1 < n and b["time"] >= days[cur + 1]["time"]:
+        while (
+            cur + 1 < n
+            and b["time"] >= days[cur + 1]["time"]
+        ):
             cur += 1
             add_bar(cur)
 
-        D = fb_config["leaveAtr"] * (atr[cur - 1] or atr[cur] or 0)
+        closed = (
+            bi < len(m5) - 1
+            or b["time"] + 300 <= now_sec
+        )
+
+        D = fb_config["leaveAtr"] * (
+            atr[cur - 1] or atr[cur] or 0
+        )
+
         gone = False
 
         for x in H:
-            if b["close"] > x["price"]:
+            if closed and b["close"] > x["price"]:
                 x["st"] = 2
                 gone = True
                 continue
-            if b["high"] >= x["price"]:
-                # Preserve the original scanner behavior: every closed
-                # candle that touches the active level is an event candidate.
+
+            if closed and b["high"] >= x["price"]:
                 x["st"] = 1
                 x["touch"] = b["time"]
-                if emit_event:
-                    events.append({
-                        "side": "H", "price": x["price"],
-                        "time": x["time"],
-                        "touch": b["time"] + duration_seconds
-                    })
+
+                events.append({
+                    "side": "H",
+                    "price": x["price"],
+                    "time": x["time"],
+                    "touch": b["time"] + 300
+                })
+
                 continue
+
             if (
-                x["st"] == 1 and x["touch"] < b["time"]
-                and (b["high"] >= x["price"] + D
-                     or b["low"] <= x["price"] - D)
+                x["st"] == 1
+                and x["touch"] < b["time"]
+                and (
+                    b["high"] >= x["price"] + D
+                    or b["low"] <= x["price"] - D
+                )
             ):
                 x["st"] = 2
                 gone = True
 
         for x in Lo:
-            if b["close"] < x["price"]:
+            if closed and b["close"] < x["price"]:
                 x["st"] = 2
                 gone = True
                 continue
-            if b["low"] <= x["price"]:
-                # Preserve the original scanner behavior: every closed
-                # candle that touches the active level is an event candidate.
+
+            if closed and b["low"] <= x["price"]:
                 x["st"] = 1
                 x["touch"] = b["time"]
-                if emit_event:
-                    events.append({
-                        "side": "L", "price": x["price"],
-                        "time": x["time"],
-                        "touch": b["time"] + duration_seconds
-                    })
+
+                events.append({
+                    "side": "L",
+                    "price": x["price"],
+                    "time": x["time"],
+                    "touch": b["time"] + 300
+                })
+
                 continue
+
             if (
-                x["st"] == 1 and x["touch"] < b["time"]
-                and (b["low"] <= x["price"] - D
-                     or b["high"] >= x["price"] + D)
+                x["st"] == 1
+                and x["touch"] < b["time"]
+                and (
+                    b["low"] <= x["price"] - D
+                    or b["high"] >= x["price"] + D
+                )
             ):
                 x["st"] = 2
                 gone = True
 
         if gone:
-            H = [x for x in H if x["st"] != 2]
-            Lo = [x for x in Lo if x["st"] != 2]
+            H = [
+                x for x in H
+                if x["st"] != 2
+            ]
 
-    # Replay only fully closed 5m candles that end no later than
-    # the first minute candle in the confirmation window.
-    # Align the hand-off to a 5m boundary. If the oldest fetched minute
-    # candle begins mid-way through a 5m candle, replay that whole 5m candle
-    # as history, then start minute confirmation at the next 5m boundary.
-    first_m1_time = (
-        (int(m1[0]["time"]) + 299) // 300
-    ) * 300
-    for b in m5:
-        if int(b["time"]) + 300 <= first_m1_time and int(b["time"]) + 300 <= now_sec:
-            process_bar(b, 300, False)
+            Lo = [
+                x for x in Lo
+                if x["st"] != 2
+            ]
 
-    # Confirm signals exclusively on fully closed 1m candles after hand-off.
-    for b in m1:
-        if (
-            int(b["time"]) >= first_m1_time
-            and int(b["time"]) + 60 <= now_sec
-        ):
-            process_bar(b, 60, True)
-
-    return {"levels": H + Lo, "events": events}
+    return {
+        "levels": H + Lo,
+        "events": events
+    }
 
 
 # ============================================================
@@ -1963,7 +1993,7 @@ def send_telegram(sym, event, atr_pct):
         else "ЛОНГ 🟢"
     )
 
-    # event["touch"] is the 1-minute candle CLOSE timestamp.
+    # event["touch"] is the 5-minute candle CLOSE timestamp.
     signal_time = datetime.fromtimestamp(
         event["touch"],
         tz=ZoneInfo("Asia/Tbilisi")
@@ -2068,7 +2098,7 @@ def send_telegram_test():
 def _attach_chart_candle(event, timeframe_bars, interval_seconds):
     """
     Find:
-    1. The timeframe candle containing the 1m signal.
+    1. The timeframe candle containing the 5m signal.
     2. The exact timeframe candle that formed the level.
 
     Keep 60 candles before the signal when possible.
@@ -2189,7 +2219,7 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
     Process one symbol independently.
 
     Daily and 4H level systems are calculated independently.
-    Both rebuild state from 5-minute history and confirm signals on closed 1-minute candles.
+    Both use 5-minute candles for false-breakout detection.
 
     Returns:
         symbol, discovered events, seed keys, success, error
@@ -2206,20 +2236,11 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
             sym
         )
 
-        # Keep the existing 288 x 5m history for level-state reconstruction.
         m5_raw = get_bars(
             exchange,
             sym,
             "5m",
             288
-        )
-
-        # Minute candles are used only for fresh signal confirmation.
-        m1_raw = get_bars(
-            exchange,
-            sym,
-            "1m",
-            35
         )
 
         days = [
@@ -2258,33 +2279,10 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
             for k in m5_raw
         ]
 
-        m1 = [
-            {
-                "time": int(k[0]),
-                "open": k[1],
-                "high": k[2],
-                "low": k[3],
-                "close": k[4],
-                "volume": k[5]
-            }
-            for k in m1_raw
-        ]
-
-        now_sec_for_candles = time.time()
-        m1 = [
-            bar for bar in m1
-            if int(bar["time"]) + 60 <= now_sec_for_candles
-        ]
-        m5 = [
-            bar for bar in m5
-            if int(bar["time"]) + 300 <= now_sec_for_candles
-        ]
-
         if (
             len(days) < 60
             or len(four_hours) < 60
             or len(m5) < 30
-            or not m1
         ):
             return (
                 sym,
@@ -2294,8 +2292,7 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
                 f"insufficient candle history "
                 f"(daily={len(days)}, "
                 f"4H={len(four_hours)}, "
-                f"5m={len(m5)}, "
-                f"closed_1m={len(m1)})"
+                f"5m={len(m5)})"
             )
 
         # ----------------------------------------------------
@@ -2374,7 +2371,6 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
         daily_result = fb_compute(
             days,
             m5,
-            m1,
             interval_seconds=86400,
             fb_config=FB_1D
         )
@@ -2388,7 +2384,6 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
         four_hour_result = fb_compute(
             four_hours,
             m5,
-            m1,
             interval_seconds=14400,
             fb_config=FB_4H
         )
@@ -2501,7 +2496,6 @@ def main():
         f"1D_min_level_age_days={MIN_LEVEL_AGE_1D_DAYS}; "
         f"4H={FB_4H}; "
         f"4H_min_level_age_days={MIN_LEVEL_AGE_4H_DAYS}; "
-        f"signal_confirmation=1m_closed; history=288x5m; "
         f"signal_freshness_minutes=15; "
         f"max_monitored={MAX_MONITORED}; "
         f"workers={SCAN_WORKERS}; "
