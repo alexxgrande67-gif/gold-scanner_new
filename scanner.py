@@ -1711,6 +1711,212 @@ def fb_compute(days, m5, now_ms=None, interval_seconds=86400, fb_config=None):
     }
 
 
+def fb_compute_incremental(
+    days,
+    m5,
+    saved_state,
+    now_ms=None,
+    interval_seconds=86400,
+    fb_config=None
+):
+    """
+    Continue false-breakout detection from persisted per-level state.
+
+    `saved_state` contains the active levels, the last processed 5m candle
+    open timestamp, and the last base-timeframe candle that was activated.
+    Only candles newer than the saved 5m cursor are processed.
+    """
+    if fb_config is None:
+        raise ValueError("fb_config must be supplied for the selected timeframe")
+
+    if not isinstance(saved_state, dict):
+        raise ValueError("Invalid incremental state")
+
+    levels = saved_state.get("levels")
+    last_m5_time = saved_state.get("last_m5_time")
+    base_time = saved_state.get("base_time")
+
+    if not isinstance(levels, list):
+        raise ValueError("Incremental state has no levels list")
+    if not isinstance(last_m5_time, int) or not isinstance(base_time, int):
+        raise ValueError("Incremental state has invalid candle cursors")
+
+    base_index_by_time = {
+        int(bar["time"]): i
+        for i, bar in enumerate(days)
+    }
+    if base_time not in base_index_by_time:
+        raise ValueError("Saved base candle is no longer in cached history")
+
+    cur = base_index_by_time[base_time]
+    n = len(days)
+    ev, atr = fb_events(days, fb_config)
+
+    H = []
+    Lo = []
+    for item in levels:
+        if not isinstance(item, dict):
+            continue
+        try:
+            level = {
+                "side": str(item["side"]),
+                "price": float(item["price"]),
+                "time": int(item["time"]),
+                "st": int(item.get("st", 0)),
+                "touch": int(item.get("touch", 0))
+            }
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        if level["st"] == 2 or level["time"] < int(days[0]["time"]):
+            continue
+        if level["side"] == "H":
+            H.append(level)
+        elif level["side"] == "L":
+            Lo.append(level)
+
+    def add_bar(index):
+        e = ev[index]
+        if not e:
+            return
+
+        for side, items, arr in (
+            ("H", e["h"], H),
+            ("L", e["l"], Lo)
+        ):
+            for item in items:
+                if any(
+                    abs(existing["price"] - item["price"])
+                    <= (e["atr"] or 0) * fb_config["mergeAtr"]
+                    for existing in arr
+                ):
+                    continue
+
+                arr.append({
+                    "side": side,
+                    "price": float(item["price"]),
+                    "time": int(item["time"]),
+                    "st": 0,
+                    "touch": 0
+                })
+                if len(arr) > 240:
+                    arr.pop(0)
+
+    events = []
+    now_sec = (
+        (now_ms or int(time.time() * 1000)) / 1000
+    )
+
+    for b in sorted(m5, key=lambda item: int(item["time"])):
+        candle_time = int(b["time"])
+        if candle_time <= last_m5_time:
+            continue
+
+        # Never process a still-open 5m candle.
+        if candle_time + 300 > now_sec:
+            continue
+
+        while (
+            cur + 1 < n
+            and candle_time >= int(days[cur + 1]["time"])
+        ):
+            # The previous base-timeframe candle is now complete. Apply
+            # the same invalidation that fb_compute() performs when it
+            # reconstructs history before the available 5m window.
+            H = [
+                x for x in H
+                if days[cur]["high"] < x["price"]
+            ]
+            Lo = [
+                x for x in Lo
+                if days[cur]["low"] > x["price"]
+            ]
+
+            cur += 1
+            add_bar(cur)
+
+        D = fb_config["leaveAtr"] * (
+            atr[cur - 1] or atr[cur] or 0
+        )
+
+        gone = False
+
+        for x in H:
+            if b["close"] > x["price"]:
+                x["st"] = 2
+                gone = True
+                continue
+
+            if b["high"] >= x["price"]:
+                x["st"] = 1
+                x["touch"] = candle_time
+
+                events.append({
+                    "side": "H",
+                    "price": x["price"],
+                    "time": x["time"],
+                    "touch": candle_time + 300
+                })
+                continue
+
+            if (
+                x["st"] == 1
+                and x["touch"] < candle_time
+                and (
+                    b["high"] >= x["price"] + D
+                    or b["low"] <= x["price"] - D
+                )
+            ):
+                x["st"] = 2
+                gone = True
+
+        for x in Lo:
+            if b["close"] < x["price"]:
+                x["st"] = 2
+                gone = True
+                continue
+
+            if b["low"] <= x["price"]:
+                x["st"] = 1
+                x["touch"] = candle_time
+
+                events.append({
+                    "side": "L",
+                    "price": x["price"],
+                    "time": x["time"],
+                    "touch": candle_time + 300
+                })
+                continue
+
+            if (
+                x["st"] == 1
+                and x["touch"] < candle_time
+                and (
+                    b["low"] <= x["price"] - D
+                    or b["high"] >= x["price"] + D
+                )
+            ):
+                x["st"] = 2
+                gone = True
+
+        if gone:
+            H = [x for x in H if x["st"] != 2]
+            Lo = [x for x in Lo if x["st"] != 2]
+
+        last_m5_time = candle_time
+
+    return {
+        "levels": H + Lo,
+        "events": events,
+        "state": {
+            "version": 1,
+            "levels": H + Lo,
+            "last_m5_time": int(last_m5_time),
+            "base_time": int(days[cur]["time"])
+        }
+    }
+
+
 # ============================================================
 # STATE
 # ============================================================
@@ -2214,15 +2420,16 @@ def _attach_chart_candle(event, timeframe_bars, interval_seconds):
 # PER-SYMBOL PROCESSING
 # ============================================================
 
-def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
+def process_symbol(exchange, sym, is_new_symbol, seen_snapshot, saved_symbol_state=None):
     """
     Process one symbol independently.
 
     Daily and 4H level systems are calculated independently.
     Both use 5-minute candles for false-breakout detection.
+    Per-level state is persisted so later runs only need new 5m candles.
 
     Returns:
-        symbol, discovered events, seed keys, success, error
+        symbol, discovered events, seed keys, success, error, level state
     """
 
     try:
@@ -2236,11 +2443,57 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
             sym
         )
 
+        # Use a short incremental request when both timeframe states are
+        # available and their cursors are still covered by the base caches.
+        saved_symbol_state = (
+            saved_symbol_state
+            if isinstance(saved_symbol_state, dict)
+            else {}
+        )
+        daily_saved = saved_symbol_state.get("1D")
+        four_hour_saved = saved_symbol_state.get("4H")
+
+        def valid_saved_cursor(saved, base_rows):
+            if not isinstance(saved, dict):
+                return False
+            last_m5 = saved.get("last_m5_time")
+            base_time = saved.get("base_time")
+            if not isinstance(last_m5, int) or not isinstance(base_time, int):
+                return False
+            return any(int(row[0]) == base_time for row in base_rows)
+
+        incremental_ready = (
+            valid_saved_cursor(daily_saved, days_raw)
+            and valid_saved_cursor(four_hour_saved, four_hours_raw)
+        )
+
+        now_sec = int(time.time())
+        if incremental_ready:
+            last_processed = min(
+                int(daily_saved["last_m5_time"]),
+                int(four_hour_saved["last_m5_time"])
+            )
+            latest_closed_open = (now_sec // 300) * 300 - 300
+            missing_bars = max(
+                0,
+                (latest_closed_open - last_processed) // 300
+            )
+
+            # If the gap exceeds the safe one-day recovery window, rebuild
+            # the per-level state from the same 288-candle bootstrap window.
+            if missing_bars > 285:
+                incremental_ready = False
+                m5_limit = 288
+            else:
+                m5_limit = max(5, int(missing_bars) + 3)
+        else:
+            m5_limit = 288
+
         m5_raw = get_bars(
             exchange,
             sym,
             "5m",
-            288
+            m5_limit
         )
 
         days = [
@@ -2279,10 +2532,20 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
             for k in m5_raw
         ]
 
+        m5.sort(key=lambda bar: int(bar["time"]))
+
+        # Closed candles only: an unfinished candle must never change
+        # persisted level state before its close is confirmed.
+        now_sec_for_candles = time.time()
+        m5 = [
+            bar for bar in m5
+            if int(bar["time"]) + 300 <= now_sec_for_candles
+        ]
+
         if (
             len(days) < 60
             or len(four_hours) < 60
-            or len(m5) < 30
+            or not m5
         ):
             return (
                 sym,
@@ -2368,12 +2631,38 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
         # Existing daily calculation remains unchanged.
         # ----------------------------------------------------
 
-        daily_result = fb_compute(
-            days,
-            m5,
-            interval_seconds=86400,
-            fb_config=FB_1D
-        )
+        if incremental_ready:
+            daily_result = fb_compute_incremental(
+                days,
+                m5,
+                daily_saved,
+                interval_seconds=86400,
+                fb_config=FB_1D
+            )
+        else:
+            daily_result = fb_compute(
+                days,
+                m5,
+                interval_seconds=86400,
+                fb_config=FB_1D
+            )
+            closed_m5 = [
+                bar for bar in m5
+                if int(bar["time"]) + 300 <= time.time()
+            ]
+            if not closed_m5:
+                raise ValueError("No closed 5m candles available for bootstrap")
+            last_closed_time = int(closed_m5[-1]["time"])
+            base_index = max(
+                i for i, bar in enumerate(days)
+                if int(bar["time"]) <= last_closed_time
+            )
+            daily_result["state"] = {
+                "version": 1,
+                "levels": daily_result["levels"],
+                "last_m5_time": last_closed_time,
+                "base_time": int(days[base_index]["time"])
+            }
 
         # ----------------------------------------------------
         # 4H LEVELS AND SIGNALS
@@ -2381,12 +2670,38 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
         # False-breakout detection still uses the 5m candles.
         # ----------------------------------------------------
 
-        four_hour_result = fb_compute(
-            four_hours,
-            m5,
-            interval_seconds=14400,
-            fb_config=FB_4H
-        )
+        if incremental_ready:
+            four_hour_result = fb_compute_incremental(
+                four_hours,
+                m5,
+                four_hour_saved,
+                interval_seconds=14400,
+                fb_config=FB_4H
+            )
+        else:
+            four_hour_result = fb_compute(
+                four_hours,
+                m5,
+                interval_seconds=14400,
+                fb_config=FB_4H
+            )
+            closed_m5 = [
+                bar for bar in m5
+                if int(bar["time"]) + 300 <= time.time()
+            ]
+            if not closed_m5:
+                raise ValueError("No closed 5m candles available for bootstrap")
+            last_closed_time = int(closed_m5[-1]["time"])
+            base_index = max(
+                i for i, bar in enumerate(four_hours)
+                if int(bar["time"]) <= last_closed_time
+            )
+            four_hour_result["state"] = {
+                "version": 1,
+                "levels": four_hour_result["levels"],
+                "last_m5_time": last_closed_time,
+                "base_time": int(four_hours[base_index]["time"])
+            }
 
         discovered = []
         seed_keys = []
@@ -2464,7 +2779,11 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
             discovered,
             seed_keys,
             True,
-            None
+            None,
+            {
+                "1D": daily_result["state"],
+                "4H": four_hour_result["state"]
+            }
         )
 
     except Exception as exc:
@@ -2473,7 +2792,8 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
             [],
             [],
             False,
-            f"{type(exc).__name__}: {exc}"
+            f"{type(exc).__name__}: {exc}",
+            None
         )
 
 
@@ -2549,6 +2869,9 @@ def main():
     )
 
     seen_snapshot = frozenset(seen)
+    level_states = state.get("level_states", {})
+    if not isinstance(level_states, dict):
+        level_states = {}
 
     discovered = []
     seed_keys = []
@@ -2579,7 +2902,8 @@ def main():
                 exchange,
                 sym,
                 is_new_symbol,
-                seen_snapshot
+                seen_snapshot,
+                level_states.get(sym)
             )
 
             futures[future] = sym
@@ -2594,7 +2918,8 @@ def main():
                     symbol_events,
                     symbol_seed_keys,
                     success,
-                    error
+                    error,
+                    symbol_level_state
                 ) = future.result()
 
                 if success:
@@ -2609,6 +2934,8 @@ def main():
                     )
 
                     seeded.add(result_sym)
+                    if isinstance(symbol_level_state, dict):
+                        level_states[result_sym] = symbol_level_state
 
                 else:
                     failed_symbols += 1
@@ -2708,6 +3035,7 @@ def main():
 
     state["seeded_symbols"] = sorted(seeded)
     state["seen"] = sorted(seen)[-10000:]
+    state["level_states"] = level_states
 
     STATE_FILE.write_text(
         json.dumps(
