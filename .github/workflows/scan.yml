@@ -1,3 +1,4 @@
+
 name: GOLD SCANNER - external and manual запуск
 
 on:
@@ -66,6 +67,7 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -97,6 +99,7 @@ jobs:
           FB_4H_MERGE_ATR: ${{ inputs.fb_4h_merge_atr }}
           FB_4H_LEAVE_ATR: ${{ inputs.fb_4h_leave_atr }}
           MIN_LEVEL_AGE_DAYS: ${{ inputs.min_level_age_days }}
+
         run: python scanner.py
 
       - name: Save scanner state and caches
@@ -124,7 +127,28 @@ jobs:
 
           if ! git diff --cached --quiet; then
             git commit -m "Update scanner state and caches [skip ci]"
-            git push
+
+            for attempt in 1 2 3; do
+              echo "Push attempt $attempt"
+
+              git fetch origin main
+
+              if ! git rebase origin/main; then
+                echo "Rebase conflict. Aborting to protect scanner state."
+                git rebase --abort
+                exit 1
+              fi
+
+              if git push origin HEAD:main; then
+                echo "Scanner state successfully saved."
+                exit 0
+              fi
+
+              echo "Push rejected. Retrying..."
+            done
+
+            echo "Could not save scanner state after 3 attempts."
+            exit 1
           else
             echo "No state or cache changes to save."
           fi
