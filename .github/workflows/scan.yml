@@ -1,0 +1,130 @@
+name: GOLD SCANNER - external and manual запуск
+
+on:
+  workflow_dispatch:
+    inputs:
+      telegram_test:
+        description: 'Send Telegram test message'
+        required: false
+        type: boolean
+        default: false
+
+      fb_1d_swing:
+        description: '1D: Swing (empty = keep saved value)'
+        required: false
+        type: string
+        default: ''
+      fb_1d_min_swing_atr:
+        description: '1D: Minimum swing ATR (empty = keep saved value)'
+        required: false
+        type: string
+        default: ''
+      fb_1d_merge_atr:
+        description: '1D: Merge ATR (empty = keep saved value)'
+        required: false
+        type: string
+        default: ''
+      fb_1d_leave_atr:
+        description: '1D: Leave ATR (empty = keep saved value)'
+        required: false
+        type: string
+        default: ''
+      fb_4h_swing:
+        description: '4H: Swing (empty = keep saved value)'
+        required: false
+        type: string
+        default: ''
+      fb_4h_min_swing_atr:
+        description: '4H: Minimum swing ATR (empty = keep saved value)'
+        required: false
+        type: string
+        default: ''
+      fb_4h_merge_atr:
+        description: '4H: Merge ATR (empty = keep saved value)'
+        required: false
+        type: string
+        default: ''
+      fb_4h_leave_atr:
+        description: '4H: Leave ATR (empty = keep saved value)'
+        required: false
+        type: string
+        default: ''
+      min_level_age_days:
+        description: 'Update minimum level age in days: 1D,4H (comma-separated); leave empty to keep saved values'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gold-scanner-scheduled-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run GOLD SCANNER
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_TEST: ${{ inputs.telegram_test && '1' || '0' }}
+          MAX_MONITORED: '1000'
+
+          FB_1D_SWING: ${{ inputs.fb_1d_swing }}
+          FB_1D_MIN_SWING_ATR: ${{ inputs.fb_1d_min_swing_atr }}
+          FB_1D_MERGE_ATR: ${{ inputs.fb_1d_merge_atr }}
+          FB_1D_LEAVE_ATR: ${{ inputs.fb_1d_leave_atr }}
+
+          FB_4H_SWING: ${{ inputs.fb_4h_swing }}
+          FB_4H_MIN_SWING_ATR: ${{ inputs.fb_4h_min_swing_atr }}
+          FB_4H_MERGE_ATR: ${{ inputs.fb_4h_merge_atr }}
+          FB_4H_LEAVE_ATR: ${{ inputs.fb_4h_leave_atr }}
+          MIN_LEVEL_AGE_DAYS: ${{ inputs.min_level_age_days }}
+        run: python scanner.py
+
+      - name: Save scanner state and caches
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add state.json
+
+          if [ -f subscribers.json ]; then
+            git add subscribers.json
+          fi
+
+          if [ -f settings.json ]; then
+            git add settings.json
+          fi
+
+          if [ -f daily_cache.json ]; then
+            git add daily_cache.json
+          fi
+
+          if [ -f 4h_cache.json ]; then
+            git add 4h_cache.json
+          fi
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Update scanner state and caches [skip ci]"
+            git push
+          else
+            echo "No state or cache changes to save."
+          fi
